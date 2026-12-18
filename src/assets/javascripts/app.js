@@ -27,7 +27,12 @@ const App = (() => {
   const TITLE_TRANSLATION_LIMIT = 50;
   const MAX_UNREAD_BADGE_COUNT = 999;
   const pendingReadUpdates = new Set();
+  let readRevision = 0;
+  let pendingNextSelection;
+  const sidebarRows = new Map();
+  let statsTimer;
   let latestItemsRequest;
+  let refreshScopeChanged = false;
   let latestStatsRequest = 0;
   let loadMoreObserver;
   let searchTranslationTimer = null;
@@ -111,44 +116,81 @@ const App = (() => {
   }
 
   // ── Sidebar ────────────────────────────────────────────────────
-  async function loadSidebar({ reloadItems = false, keepPosition = false } = {}) {
+  async function loadSidebar({ reloadItems = false } = {}) {
     const [feeds, folders] = await Promise.all([
-      API.getFeeds(), API.getFolders(), reloadItems ? null : loadStats(false),
+      API.getFeeds(), API.getFolders(), reloadItems ? null : loadStats(),
     ]);
+    const oldNames = itemFeedNames();
     state.feeds    = feeds   || [];
     state.folders  = folders || [];
+    if (!reloadItems && state.items.length) {
+      // A feed may have acquired its title after the last article delta.
+      const names = itemFeedNames();
+      if (state.feeds.some(feed => names.get(feed.id) !== oldNames.get(feed.id))) {
+        state.items.forEach((item, index) => {
+          if (names.get(item.feed_id) !== oldNames.get(item.feed_id)) {
+            itemList.children[index].querySelector('.item-feed-name').textContent = names.get(item.feed_id) || '';
+          }
+        });
+      }
+    }
     if (reloadItems) {
-      await loadItems(true, { refreshStats: false, keepPosition });
+      await loadItems(true, { refreshStats: false });
       await loadStats(false);
     }
     renderSidebar();
   }
 
   async function loadStats(updateSidebar = true, { keepEmptyUnreadFeeds = true } = {}) {
+    clearTimeout(statsTimer);
     const request = ++latestStatsRequest;
+    const revision = readRevision;
     try {
       const stats = await API.getStats();
-      if (!stats || request !== latestStatsRequest) return;
+      if (!stats || request !== latestStatsRequest) return false;
       const starredView = state.filter === 'starred';
-      const previousCounts = starredView ? state.starStats : state.feedStats;
-      state.feedStats = stats.unread || {};
-      state.starStats = stats.starred || {};
-      if (!updateSidebar || state.filter === 'all') return;
-      const counts = starredView ? state.starStats : state.feedStats;
-      const feeds = Object.keys(previousCounts);
-      if (feeds.length === Object.keys(counts).length && feeds.every(id => previousCounts[id] === counts[id])) return;
-      if (keepEmptyUnreadFeeds && state.filter === 'unread' && state.unreadListNeedsRefresh) {
-        syncUnreadSidebarCounts();
-      } else {
-        renderSidebar();
+      const previous = starredView ? state.starStats : state.feedStats;
+      // A concurrent read might already be in the snapshot. Its completion
+      // schedules another sync. Star counts are independent of those writes.
+      const current = revision === readRevision && !pendingReadUpdates.size;
+      if (current) {
+        const counts = stats.unread || {};
+        // A trailing read sync can see an arrival before the next status poll.
+        if (btnRefresh.disabled && state.sourceType !== 'all') {
+          refreshScopeChanged ||= scopeCountsChanged(state.feedStats, counts);
+        }
+        state.feedStats = counts;
       }
+      state.starStats = stats.starred || {};
+      if (updateSidebar && state.filter !== 'all' && (current || starredView)) {
+        syncSidebarCounts(previous, starredView ? state.starStats : state.feedStats,
+          keepEmptyUnreadFeeds && !starredView && state.unreadListNeedsRefresh);
+      }
+      return current;
     } catch (err) {
       console.error('load article counts:', err);
+      return false;
     }
   }
 
-  function renderSidebar() {
+  function syncSidebarCounts(previous, counts, keepZero) {
+    const ids = new Set([...Object.keys(previous), ...Object.keys(counts)]);
+    for (const id of ids) {
+      const before = previous[id] || 0;
+      const after = counts[id] || 0;
+      if (after === before) continue;
+      if (!sidebarRows.has(+id) || (!after && !keepZero)) {
+        renderSidebar(keepZero);
+        return;
+      }
+      updateSidebarCount(+id, after, after - before);
+    }
+  }
+
+  function renderSidebar(keepZero = false) {
+    const retained = keepZero ? new Set(sidebarRows.keys()) : null;
     feedList.innerHTML = '';
+    sidebarRows.clear();
 
     // Build folder map
     const byFolder = {};
@@ -165,7 +207,7 @@ const App = (() => {
     // Render folders
     state.folders.forEach(folder => {
       const folderFeeds = byFolder[folder.id] || [];
-      const visibleFolderFeeds = visibleSidebarFeeds(folderFeeds);
+      const visibleFolderFeeds = visibleSidebarFeeds(folderFeeds, retained);
       if ((state.filter === 'unread' || state.filter === 'starred') && visibleFolderFeeds.length === 0) return;
       const folderCount = sidebarCount(folderFeeds);
       const isActive = state.sourceType === 'folder' && state.sourceId === folder.id;
@@ -186,8 +228,9 @@ const App = (() => {
       const feedsUl = document.createElement('ul');
       feedsUl.className = 'folder-feeds';
       feedsUl.hidden = !isOpen;
+      const folderBadge = { row: header, count: folderCount };
       visibleFolderFeeds.forEach(feed => {
-        feedsUl.appendChild(makeFeedLi(feed));
+        feedsUl.appendChild(makeFeedLi(feed, folderBadge));
       });
 
       // Triangle click toggles open/closed; clicking the rest of the header
@@ -211,14 +254,14 @@ const App = (() => {
     });
 
     // Render unfoldered feeds
-    visibleSidebarFeeds(unfoldered).forEach(feed => {
+    visibleSidebarFeeds(unfoldered, retained).forEach(feed => {
       feedList.appendChild(makeFeedLi(feed));
     });
   }
 
-  function visibleSidebarFeeds(feeds) {
+  function visibleSidebarFeeds(feeds, retained) {
     if (state.filter === 'unread') {
-      return feeds.filter(feed => (state.feedStats[feed.id] || 0) > 0);
+      return feeds.filter(feed => (state.feedStats[feed.id] || 0) > 0 || retained?.has(feed.id));
     }
     if (state.filter === 'starred') {
       return feeds.filter(feed => (state.starStats[feed.id] || 0) > 0);
@@ -266,7 +309,7 @@ const App = (() => {
     return true;
   }
 
-  function makeFeedLi(feed) {
+  function makeFeedLi(feed, folder = null) {
     const count = sidebarFeedCount(feed);
     const isActive = state.sourceType === 'feed' && state.sourceId === feed.id;
 
@@ -275,6 +318,8 @@ const App = (() => {
 
     const row = document.createElement('div');
     row.className = 'feed-row' + (isActive ? ' active' : '');
+
+    sidebarRows.set(feed.id, { row, folder });
 
     // Favicon
     const img = document.createElement('img');
@@ -300,7 +345,7 @@ const App = (() => {
   }
 
   function appendCountBadge(row, count) {
-    setCountBadge(row, count);
+    setCountBadge(row, count, { showZero: state.filter === 'unread' });
   }
 
   function setCountBadge(row, count, { showZero = false } = {}) {
@@ -317,21 +362,14 @@ const App = (() => {
     updateCountBadge(badge, count);
   }
 
-  function syncUnreadSidebarCounts() {
-    feedList.querySelectorAll('[data-feed-id]').forEach(li => {
-      const feedID = +li.dataset.feedId;
-      const row = li.querySelector('.feed-row');
-      if (row) setCountBadge(row, state.feedStats[feedID] || 0, { showZero: true });
-    });
-    feedList.querySelectorAll('[data-folder-id]').forEach(li => {
-      const folderID = +li.dataset.folderId;
-      const row = li.querySelector('.folder-header');
-      if (!row) return;
-      const count = state.feeds
-        .filter(feed => feed.folder_id === folderID)
-        .reduce((sum, feed) => sum + (state.feedStats[feed.id] || 0), 0);
-      setCountBadge(row, count, { showZero: true });
-    });
+  function updateSidebarCount(feedID, count, delta) {
+    const entry = sidebarRows.get(feedID);
+    if (!entry) return;
+    setCountBadge(entry.row, count, { showZero: true });
+    if (entry.folder) {
+      entry.folder.count += delta;
+      setCountBadge(entry.folder.row, entry.folder.count, { showZero: true });
+    }
   }
 
   function applyUnreadListRefresh(redraw = true) {
@@ -397,16 +435,25 @@ const App = (() => {
   }
 
   // ── Item list ──────────────────────────────────────────────────
-  async function loadItems(reset = true, {
-    refreshStats = true, translationRevision, keepPosition = translationRevision !== undefined,
-  } = {}) {
-    if (!reset && (state.loading || !state.nextCursor)) return;
-
-    if (translationRevision !== undefined && state.loading && latestItemsRequest?.translationRevision === translationRevision) return;
-
-    const request = { translationRevision };
+  function loadItems(reset = true, options = {}) {
+    if (!reset && !state.nextCursor) return;
+    if (state.loading && (!reset || (options.translationRevision !== undefined &&
+        latestItemsRequest.translationRevision === options.translationRevision))) {
+      return latestItemsRequest.promise;
+    }
+    const request = { reset, translationRevision: options.translationRevision };
     latestItemsRequest = request;
+    request.promise = fetchItems(request, options);
+    return request.promise;
+  }
+
+  async function fetchItems(request, {
+    refreshStats = true, translationRevision, keepPosition = translationRevision !== undefined,
+  }) {
+    const { reset } = request;
     if (reset && !keepPosition) {
+      refreshScopeChanged = false;
+      pendingNextSelection = null;
       state.items = [];
       state.nextCursor = null;
       state.translationRevision = null;
@@ -418,10 +465,23 @@ const App = (() => {
     const params = buildItemParams();
     const extraResults = translationRevision !== undefined ? TITLE_TRANSLATION_LIMIT : 0;
     params.limit = keepPosition ? Math.max(PAGE_SIZE, state.items.length + extraResults) : PAGE_SIZE;
-    params.cursor = reset ? null : state.nextCursor;
+    if (!reset) params.cursor = state.nextCursor;
+    const refreshing = keepPosition && translationRevision === undefined;
 
     try {
-      const data = await API.getItems(params);
+      let data = refreshing ? await API.refreshItems(params, state.items) : await API.getItems(params);
+      // A bulk write also covers unseen rows. Before appending an overlapping
+      // page, recheck the same cursor after success, keeping earlier rows intact.
+      while (!reset && request === latestItemsRequest) {
+        const bulk = [...pendingReadUpdates].findLast(write => !write.item);
+        if (bulk) {
+          await bulk.promise;
+        } else if (request.retryPage) {
+          request.retryPage = false;
+          request.localChanges = undefined;
+          data = await API.getItems(params);
+        } else break;
+      }
       if (request !== latestItemsRequest) return;
       const translations = data?.title_translations;
       const revision = translations?.revision ?? null;
@@ -430,14 +490,22 @@ const App = (() => {
         return loadItems(true, { refreshStats, translationRevision: revision });
       }
       const newItems = data?.items || [];
-      state.nextCursor = data?.next_cursor || null;
-      state.translationRevision = revision;
       if (keepPosition) {
-        replaceItemList(newItems);
+        const ids = refreshing ? data.ids || [] : newItems.map(item => item.id);
+        // Field overrides cannot repair membership or a stale cursor.
+        if (conflictsWithFilter(request, ids)) {
+          return loadItems(true, { refreshStats, keepPosition: true });
+        }
+        replaceItemList(ids, newItems, request);
       } else {
+        if (request.localChanges) {
+          for (const item of newItems) Object.assign(item, request.localChanges.get(item.id));
+        }
         state.items.push(...newItems);
         renderItems(newItems);
       }
+      state.nextCursor = data?.next_cursor || null;
+      state.translationRevision = revision;
       itemListEmpty.textContent = 'No items';
       itemListEmpty.hidden = state.items.length > 0;
       if (refreshStats) loadStats();
@@ -449,6 +517,7 @@ const App = (() => {
       }
     } catch (err) {
       if (request !== latestItemsRequest) return;
+      pendingNextSelection = null;
       console.error('loadItems:', err);
       const retry = document.createElement('button');
       retry.type = 'button';
@@ -459,22 +528,73 @@ const App = (() => {
       itemListEmpty.appendChild(retry);
       itemListEmpty.hidden = false;
     } finally {
-      if (request === latestItemsRequest) state.loading = false;
+      if (request === latestItemsRequest) {
+        state.loading = false;
+        const selection = pendingNextSelection;
+        pendingNextSelection = null;
+        if (selection && selection === state.selectedDetail && currentIndex() >= 0) navigateItems(1);
+      }
     }
   }
 
-  function replaceItemList(items) {
-    const scrollTop = itemList.scrollTop;
-    const listTop = itemList.getBoundingClientRect().top;
-    const anchor = scrollTop > 0 && [...itemList.children].find(row =>
-      row.dataset.itemId && row.getBoundingClientRect().bottom > listTop);
-    const anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
+  function conflictsWithFilter(request, ids) {
+    if (state.filter === 'all') return false;
+    if (!request.localChanges) return false;
+    const visible = new Set(ids);
+    for (const [id, change] of request.localChanges) {
+      if (state.filter === 'unread' && change.status && visible.has(id) !== (change.status === 'unread')) return true;
+      if (state.filter === 'starred' && change.starred !== undefined && visible.has(id) !== change.starred) return true;
+    }
+    return false;
+  }
 
-    state.items = items;
-    itemList.replaceChildren(loadMoreSentinel);
-    renderItems(items);
-    const row = anchor && itemList.querySelector(`[data-item-id="${anchor.dataset.itemId}"]`);
-    itemList.scrollTop = row ? itemList.scrollTop + row.getBoundingClientRect().top - anchorTop : scrollTop;
+  function replaceItemList(ids, changes, request) {
+    if (!changes.length && ids.length === state.items.length && ids.every((id, i) => id === state.items[i].id)) return;
+    const old = new Map(state.items.map(item => [item.id, item]));
+    const selected = state.selectedDetail?.item;
+    const changed = new Map(changes.map(item => [item.id, item]));
+    const keep = new Set(ids);
+    const rows = new Map([...itemList.children].filter(row => row.dataset.itemId)
+      .map(row => [+row.dataset.itemId, row]));
+    const scrollTop = itemList.scrollTop;
+    const top = itemList.getBoundingClientRect().top;
+    const anchor = scrollTop > 0 && state.items.find(item =>
+      keep.has(item.id) && rows.get(item.id).getBoundingClientRect().bottom > top);
+    const anchorRow = anchor && rows.get(anchor.id);
+    const anchorTop = anchorRow && anchorRow.getBoundingClientRect().top;
+
+    for (const [id, row] of rows) {
+      if (!keep.has(id)) row.remove();
+    }
+    const feedNames = itemFeedNames();
+    let before = itemList.firstElementChild;
+    state.items = ids.map(id => {
+      const update = changed.get(id);
+      // Keep the object captured by the row's click handler, including a
+      // cached body and any in-flight detail request.
+      const item = old.get(id) || (selected?.id === id ? selected : update);
+      if (update) {
+        Object.assign(item, update, request.localChanges?.get(id));
+        if (selected?.id === id) {
+          Object.assign(selected, item);
+          detailTitle.textContent = itemTitle(item);
+          updateDetailToolbar(selected);
+        }
+      }
+      const row = rows.get(id) || makeItemRow(item);
+      if (update || !rows.has(id)) fillItemRow(row, item, feedNames.get(item.feed_id) || '');
+      if (row !== before) itemList.insertBefore(row, before);
+      before = row.nextElementSibling;
+      return item;
+    });
+    itemList.scrollTop = anchorRow ? itemList.scrollTop + anchorRow.getBoundingClientRect().top - anchorTop : scrollTop;
+  }
+
+  // A list snapshot can be older than a successful write on the same row.
+  function rememberItemChange(id, change) {
+    if (!state.loading) return;
+    const changes = latestItemsRequest.localChanges ??= new Map();
+    changes.set(id, { ...changes.get(id), ...change });
   }
 
   function buildItemParams() {
@@ -490,34 +610,44 @@ const App = (() => {
     return p;
   }
 
+  function itemFeedNames() {
+    return new Map(state.feeds.map(feed => [feed.id, feed.title || feed.feed_url]));
+  }
+
   function renderItems(items) {
-    const feedMap = {};
-    state.feeds.forEach(f => { feedMap[f.id] = f.title || f.feed_url; });
+    const feedNames = itemFeedNames();
+    for (const item of items) {
+      const row = makeItemRow(item);
+      fillItemRow(row, item, feedNames.get(item.feed_id) || '');
+      itemList.insertBefore(row, loadMoreSentinel);
+    }
+  }
 
-    items.forEach(item => {
-      const li = document.createElement('li');
-      li.dataset.itemId = item.id;
-      li.setAttribute('role', 'option');
-      const isSelected = item.id === state.selectedDetail?.item.id;
-      li.setAttribute('aria-selected', String(isSelected));
-      const isUnread  = item.status === 'unread';
-      const isStarred = !!item.starred;
-      li.className = 'item-entry' +
-        (isUnread  ? ' unread'  : '') +
-        (isStarred ? ' starred' : '') +
-        (isSelected ? ' selected' : '');
+  function makeItemRow(item) {
+    const li = document.createElement('li');
+    li.dataset.itemId = item.id;
+    li.setAttribute('role', 'option');
+    li.addEventListener('click', () => selectItem(item));
+    return li;
+  }
 
-      li.innerHTML =
-        `<div class="item-top-row">` +
-          `<span class="item-feed-name">${escHTML(feedMap[item.feed_id] || '')}</span>` +
-          (isStarred ? `<span class="item-star-mark">&#x2605;</span>` : '') +
-          `<span class="item-date">${relativeDate(item.date)}</span>` +
-        `</div>` +
-        `<span class="item-title">${escHTML(itemTitle(item))}</span>`;
+  function fillItemRow(li, item, feedName) {
+    const isSelected = item.id === state.selectedDetail?.item.id;
+    li.setAttribute('aria-selected', String(isSelected));
+    const isUnread  = item.status === 'unread';
+    const isStarred = !!item.starred;
+    li.className = 'item-entry' +
+      (isUnread  ? ' unread'  : '') +
+      (isStarred ? ' starred' : '') +
+      (isSelected ? ' selected' : '');
 
-      li.addEventListener('click', () => selectItem(item));
-      itemList.insertBefore(li, loadMoreSentinel);
-    });
+    li.innerHTML =
+      `<div class="item-top-row">` +
+        `<span class="item-feed-name">${escHTML(feedName)}</span>` +
+        (isStarred ? `<span class="item-star-mark">&#x2605;</span>` : '') +
+        `<span class="item-date">${relativeDate(item.date)}</span>` +
+      `</div>` +
+      `<span class="item-title">${escHTML(itemTitle(item))}</span>`;
   }
 
   // ── Item selection ─────────────────────────────────────────────
@@ -556,21 +686,22 @@ const App = (() => {
     return item ? state.items.findIndex(i => i.id === item.id) : -1;
   }
 
-  async function navigateItems(dir) {
+  function navigateItems(dir) {
     const items = state.items;
     if (!items.length) return;
-    const idx    = currentIndex();
-    const newIdx = Math.max(0, Math.min(items.length - 1, idx + dir));
-
-    // Auto-load more if near end
-    if (newIdx >= items.length - 5 && state.nextCursor) {
-      await loadItems(false);
-      if (items !== state.items) return;
+    const idx = currentIndex();
+    const target = Math.max(0, idx + dir);
+    if (target < items.length) {
+      if (target !== idx) selectItem(items[target]);
+      if (target >= items.length - 5 && state.nextCursor) loadItems(false);
+      return;
     }
 
-    if (newIdx !== idx || idx === -1) {
-      selectItem(state.items[newIdx]);
-    }
+    // A translation revision can replace this page while it loads. The
+    // winning request takes one step from the still-selected article.
+    if (!state.nextCursor) return;
+    pendingNextSelection = state.selectedDetail;
+    loadItems(false);
   }
 
   // ── Article detail ─────────────────────────────────────────────
@@ -673,6 +804,8 @@ const App = (() => {
       return;
     }
 
+    item.starred = newStarred;
+    rememberItemChange(item.id, { starred: newStarred });
     const li = itemList.querySelector(`[data-item-id="${item.id}"]`);
     if (li) {
       li.classList.toggle('starred', newStarred);
@@ -702,36 +835,84 @@ const App = (() => {
     }
   }
 
-  async function toggleRead() {
-    const item = state.selectedDetail?.item;
-    if (!item) return;
-    const newStatus = item.status === 'read' ? 'unread' : 'read';
-    await setItemStatus(item, newStatus);
+  function requestedStatus(item) {
+    const pending = [...pendingReadUpdates].findLast(write => write.matches(item));
+    return pending?.status ?? item.status;
   }
 
-  async function setItemStatus(item, status) {
-    if (item.status === status || pendingReadUpdates.has(item.id)) return;
-    pendingReadUpdates.add(item.id);
-    try {
-      await API.updateItem(item.id, { status });
-      item.status = status;
-      const listedItem = state.items.find(entry => entry.id === item.id);
-      if (listedItem) listedItem.status = status;
-      const li = itemList.querySelector(`[data-item-id="${item.id}"]`);
-      if (li) li.classList.toggle('unread', status === 'unread');
-      const selectedItem = state.selectedDetail?.item;
-      if (selectedItem?.id === item.id) {
-        selectedItem.status = status;
-        updateDetailToolbar(selectedItem);
-      }
+  function toggleRead() {
+    const item = state.selectedDetail?.item;
+    if (item) return setItemStatus(item, requestedStatus(item) === 'read' ? 'unread' : 'read');
+  }
 
-      // Keep the current unread rows until the next source navigation.
+  // Folder membership can change on another device. Order bulk writes
+  // against all other writes, but keep reads of distinct articles parallel.
+  function queueReadUpdate(item, status, matches, save) {
+    const earlier = [...pendingReadUpdates].filter(write =>
+      !item || !write.item || write.matches(item));
+    const write = { item, status, matches };
+    pendingReadUpdates.add(write);
+    write.promise = Promise.all(earlier.map(other => other.promise))
+      .then(save)
+      .catch(err => console.error('set item status:', err))
+      .finally(() => {
+        pendingReadUpdates.delete(write);
+        ++readRevision;
+        clearTimeout(statsTimer);
+        if (!pendingReadUpdates.size) {
+          if (item) statsTimer = setTimeout(() => loadStats(), 750);
+          else loadStats();
+        }
+      });
+    return write.promise;
+  }
+
+  function setItemStatus(item, status) {
+    if (requestedStatus(item) === status) return;
+    const { filter, sourceType, sourceId, search } = state;
+    return queueReadUpdate(item, status, entry => entry.id === item.id, async () => {
+      const changed = await API.updateItem(item.id, { status });
+      const index = state.items.findIndex(entry => entry.id === item.id);
+      rememberItemChange(item.id, { status });
+      applyItemStatus(item, status, index);
+      // A delta or a reload of the same source can omit a still-read row.
+      // Check membership after the pending snapshot, regardless of selection.
+      if (status === 'unread' && filter === 'unread' && index < 0) {
+        refreshItemList(() =>
+          state.filter === filter && state.search === search &&
+          state.sourceType === sourceType && state.sourceId === sourceId &&
+          !state.items.some(entry => entry.id === item.id));
+      }
+      if (changed) {
+        changeUnreadCount(item.feed_id, status === 'unread' ? 1 : -1);
+        if (state.filter === 'unread' && !state.unreadListNeedsRefresh && !state.feedStats[item.feed_id]) {
+          renderSidebar();
+        }
+      }
+    });
+  }
+
+  function changeUnreadCount(feedID, delta) {
+    const before = state.feedStats[feedID] || 0;
+    const after = Math.max(0, before + delta);
+    if (after) state.feedStats[feedID] = after;
+    else delete state.feedStats[feedID];
+    if (state.filter !== 'unread') return;
+    if (after && !sidebarRows.has(feedID)) renderSidebar(true);
+    else updateSidebarCount(feedID, after, after - before);
+  }
+
+  function applyItemStatus(item, status, index) {
+    item.status = status;
+    if (index >= 0) {
       if (state.filter === 'unread') state.unreadListNeedsRefresh = true;
-      loadStats();
-    } catch (err) {
-      console.error('set item status:', err);
-    } finally {
-      pendingReadUpdates.delete(item.id);
+      state.items[index].status = status;
+      itemList.children[index].classList.toggle('unread', status === 'unread');
+    }
+    const selectedItem = state.selectedDetail?.item;
+    if (selectedItem?.id === item.id) {
+      selectedItem.status = status;
+      updateDetailToolbar(selectedItem);
     }
   }
 
@@ -1016,22 +1197,49 @@ const App = (() => {
   }
 
   // ── Mark all read ──────────────────────────────────────────────
+  function sourceIncludesFeed(feedID) {
+    if (state.sourceType === 'feed') return state.sourceId === feedID;
+    if (state.sourceType === 'folder') {
+      return state.feeds.some(feed => feed.id === feedID && feed.folder_id === state.sourceId);
+    }
+    return true;
+  }
+
   async function markAllRead() {
     if (!window.confirm('Mark all items in this view as read?')) return;
 
     const params = {};
     if (state.sourceType === 'feed')   params.feed_id   = state.sourceId;
     if (state.sourceType === 'folder') params.folder_id = state.sourceId;
-    await API.markAllRead(params);
-    // Keep the current unread list visible until the user navigates back to
-    // the source list, matching the behavior when opening a single item.
-    state.items.forEach(item => {
-      item.status = 'read';
-      const li = itemList.querySelector(`[data-item-id="${item.id}"]`);
-      if (li) li.classList.remove('unread');
+    // Only rows already in this view are known targets. A concurrent list
+    // response may include articles saved after the server committed the POST.
+    const targets = new Map(state.items.map(item => [item.id, item.feed_id]));
+    const selected = state.selectedDetail?.item;
+    // A refresh can leave the detail open after its feed left this folder.
+    if (selected && !targets.has(selected.id) && sourceIncludesFeed(selected.feed_id)) {
+      targets.set(selected.id, selected.feed_id);
+    }
+    const matches = item => targets.has(item.id);
+    return queueReadUpdate(null, 'read', matches, async () => {
+      await API.markAllRead(params);
+      if (state.loading && !latestItemsRequest.reset) {
+        latestItemsRequest.retryPage = true;
+      } else if (state.loading) {
+        for (const id of targets.keys()) rememberItemChange(id, { status: 'read' });
+      }
+      // Navigation may have changed the visible rows while the POST waited.
+      state.items.forEach((item, index) => {
+        if (matches(item)) applyItemStatus(item, 'read', index);
+      });
+      const detail = state.selectedDetail?.item;
+      if (detail && matches(detail) && currentIndex() < 0) applyItemStatus(detail, 'read', -1);
+      // After navigation the immediate stats sync knows about new arrivals.
+      // A queued toggle, however, needs a local baseline before that sync.
+      if (!state.unreadListNeedsRefresh && pendingReadUpdates.size === 1) return;
+      for (const id of new Set(targets.values())) {
+        if (state.feedStats[id]) changeUnreadCount(id, -state.feedStats[id]);
+      }
     });
-    if (state.filter === 'unread') state.unreadListNeedsRefresh = true;
-    await loadStats();
   }
 
   // ── Search ─────────────────────────────────────────────────────
@@ -1109,6 +1317,19 @@ const App = (() => {
     inputOPMLFile.value = '';
   }
 
+  function scopeCountsChanged(previous, current) {
+    const changed = id => previous[id] !== current[id];
+    if (state.sourceType === 'feed') return changed(state.sourceId);
+    return state.feeds.some(feed => feed.folder_id === state.sourceId && changed(feed.id));
+  }
+
+  async function refreshItemList(stillNeeded) {
+    // Finish a pending page before taking the list of known IDs.
+    while (state.loading) await latestItemsRequest.promise;
+    if (stillNeeded && !stillNeeded()) return;
+    return loadItems(true, { refreshStats: false, keepPosition: true });
+  }
+
   // ── Event listeners ────────────────────────────────────────────
   function setupEventListeners() {
     // Status filter tabs
@@ -1120,6 +1341,7 @@ const App = (() => {
     btnRefresh.addEventListener('click', async () => {
       btnRefresh.setAttribute('aria-busy', 'true');
       btnRefresh.disabled = true;
+      refreshScopeChanged = false;
       try {
         const refresh = await API.refreshFeeds();
         let articleRevision = refresh?.article_revision;
@@ -1127,16 +1349,27 @@ const App = (() => {
         while (status?.running) {
           if (status.article_revision !== articleRevision) {
             articleRevision = status.article_revision;
-            await Promise.all([
-              loadItems(true, { refreshStats: false, keepPosition: true }),
-              loadStats(true, { keepEmptyUnreadFeeds: false }),
-            ]);
+            const current = await loadStats(true, { keepEmptyUnreadFeeds: false });
+            // New articles arrive unread and unstarred. Defer unrelated
+            // feeds and any same-count replacements to the final check.
+            const relevant = state.filter !== 'starred' &&
+              (!current || state.sourceType === 'all' || refreshScopeChanged);
+            refreshScopeChanged = false;
+            if (relevant) await refreshItemList();
           }
           await new Promise(resolve => setTimeout(resolve, 500));
           status = await API.getStatus();
         }
         if (!status) return;
-        await loadSidebar({ reloadItems: true, keepPosition: true });
+        await loadSidebar();
+        // Unchanged counts and arrival revision cannot detect exchanged
+        // read states or a feed moving between folders.
+        await refreshItemList();
+        state.items.forEach((item, index) => {
+          const date = itemList.children[index].querySelector('.item-date');
+          const text = relativeDate(item.date);
+          if (date.textContent !== text) date.textContent = text;
+        });
       } catch (err) {
         alert('Refresh failed: ' + err.message);
       } finally {

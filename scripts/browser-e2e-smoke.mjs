@@ -81,7 +81,7 @@ function makeItem(id, feedId) {
     feed_id: feedId,
     guid: `guid-${id}`,
     title: `Sample article ${id} with a headline long enough to wrap`,
-    title_translation_state: 'none',
+    title_translation_state: 'pending',
     link: `https://example.invalid/article/${id}`,
     date: new Date(now - id * 3600e3).toISOString(),
     content: `<p id="body-${id}">Body of article ${id}. Here is a <a href="https://example.invalid/">link</a> and a <a href="#body-${id}">jump</a>.</p>`,
@@ -97,14 +97,14 @@ const feed2Items = Array.from({ length: 3 }, (_, i) => makeItem(200 + i, 2));
 const allItems = [...feed1Items, ...feed2Items];
 
 const FOLDERS = [
-  { id: 1, title: 'Tech News', is_expanded: true },
+  { id: 10, title: 'Tech News', is_expanded: true },
   { id: 2, title: 'Empty Folder', is_expanded: true },
 ];
 const ICON = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiI+PHJlY3Qgd2lkdGg9IjE2IiBoZWlnaHQ9IjE2IiByeD0iMyIgZmlsbD0iIzAxNzJhZCIvPjwvc3ZnPg==';
 const ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" rx="3" fill="#0172ad"/></svg>';
 const FEEDS = [
   {
-    id: 1, folder_id: 1, title: 'Alpha Feed',
+    id: 1, folder_id: 10, title: 'Alpha Feed',
     feed_url: 'https://example.invalid/alpha.xml', site_url: 'https://example.invalid/',
     icon: ICON, last_refreshed: null, title_filter_keywords: '',
   },
@@ -159,18 +159,37 @@ async function main() {
     let articleRevision = 0;
     const translationStatus = { running: false, revision: 0 };
     let firstPageGate;
+    let nextPageGate;
+    let listResponseGate;
+    const refreshChanges = [];
+    let deltaResponseGate;
+    let markAllGate;
+    let markAllResponseGate;
+    const inScope = q => allItems.filter(item => {
+      if (q.has('feed_id') && item.feed_id !== Number(q.get('feed_id'))) return false;
+      const feed = feeds.find(feed => feed.id === item.feed_id);
+      return !q.has('folder_id') || feed?.folder_id === Number(q.get('folder_id'));
+    });
     let readGate;
+    let unreadGate;
+    let failNextRead = false;
+    let failNextFolders = false;
+    let sawReadFailure = false;
     let translationStatusGate;
     let translatedSearchGate;
     page.on('console', (msg) => {
       if (msg.type() !== 'error') return;
-      if (msg.location().url === `${base}${retryDetailPath}` && msg.text().includes('503')) return;
+      if ([`${base}${retryDetailPath}`, `${base}/api/folders`].includes(msg.location().url) && msg.text().includes('503')) return;
+      if (msg.text().startsWith('set item status:') && msg.text().includes('PUT /api/items/102 → 503')) {
+        sawReadFailure = true;
+        return;
+      }
       errors.push(msg.text());
     });
     page.on('pageerror', (err) => errors.push(String(err)));
     page.on('response', (res) => {
       const { pathname } = new URL(res.url());
-      if (res.status() >= 400 && !(res.status() === 503 && pathname === retryDetailPath)) {
+      if (res.status() >= 400 && !(res.status() === 503 && [retryDetailPath, '/api/folders'].includes(pathname))) {
         badResponses.push(`${res.status()} ${pathname}`);
       }
       if (pathname.startsWith('/stylesheets/') || pathname.startsWith('/javascripts/')) {
@@ -198,6 +217,10 @@ async function main() {
           ? noContent()
           : ok({ theme: 'light', font_size: 'medium', refresh_rate: '30', item_max_age_days: '30' });
       }
+      if (path === '/api/folders' && failNextFolders) {
+        failNextFolders = false;
+        return route.fulfill({ status: 503, body: '' });
+      }
       if (path === '/api/folders') return ok(FOLDERS);
       if (path === '/api/feeds/find') return ok([]);
       if (path === '/api/feeds') {
@@ -206,7 +229,7 @@ async function main() {
           feeds.push(feed);
           return ok(feed);
         }
-        return ok(feeds);
+        return ok(url.searchParams.get('include_icon') === '0' ? feeds.map(feed => ({ ...feed, icon: null })) : feeds);
       }
       if (path === '/api/feeds/refresh' && req.method() === 'POST') {
         refreshRunning = true;
@@ -232,15 +255,15 @@ async function main() {
       if (/^\/api\/feeds\/\d+\/icon$/.test(path)) {
         return route.fulfill({ status: 200, contentType: 'image/svg+xml', body: ICON_SVG });
       }
-      if (path === '/api/items' && req.method() === 'GET') {
+      const delta = path === '/api/items/refresh' && req.method() === 'POST';
+      if ((path === '/api/items' && req.method() === 'GET') || delta) {
         const q = url.searchParams;
+        if (nextPageGate && q.has('cursor')) await nextPageGate;
         if (firstPageGate && !q.has('cursor')) await firstPageGate;
         if (translatedSearchGate && q.get('search') && Number(q.get('limit')) > 40) {
           await translatedSearchGate;
         }
-        let items = allItems;
-        if (q.get('feed_id')) items = items.filter((it) => it.feed_id === Number(q.get('feed_id')));
-        if (q.get('folder_id')) items = items.filter((it) => it.feed_id === Number(q.get('folder_id')));
+        let items = inScope(q);
         if (q.get('status') === 'unread') items = items.filter((it) => it.status === 'unread');
         if (q.get('starred') === 'true') items = items.filter((it) => it.starred);
         const search = q.get('search');
@@ -249,19 +272,34 @@ async function main() {
         const offset = Number(q.get('offset') || 0);
         // Fixture IDs increase as dates get older.
         const remaining = items.filter((it) => it.id > cursor).slice(offset);
-        const limit = Number(q.get('limit') || 40);
+        const known = delta ? req.postDataJSON() : [];
+        const tail = known.findLast(old => allItems.some(item => item.id === old.id))?.id;
+        const limit = Math.max(Number(q.get('limit') || 40), remaining.filter(item => item.id <= tail).length);
         const nextCursor = remaining.length > limit ? String(remaining[limit - 1].id) : undefined;
         const pageItems = remaining.slice(0, limit);
-        return ok({
-          items: q.get('include_content') === '0'
-            ? pageItems.map(({ content, guid, image, ...summary }) => summary)
+        const changes = pageItems.filter(item => !known.some(old =>
+          old.id === item.id && (old.status || 'unread') === item.status && !!old.starred === item.starred &&
+          (old.title_translation_state || 'pending') === item.title_translation_state));
+        if (delta) refreshChanges.push(changes.map(item => item.id));
+        const result = {
+          ids: delta ? pageItems.map(item => item.id) : undefined,
+          items: delta || q.get('include_content') === '0'
+            ? changes.map(({ content, guid, image, ...summary }) => summary)
             : pageItems,
           next_cursor: nextCursor,
-          total: q.get('include_total') === '0' ? undefined : items.length,
-          title_translations: search ? translationStatus : undefined,
-        });
+          total: delta || q.get('include_total') === '0' ? undefined : items.length,
+          title_translations: search ? { ...translationStatus } : undefined,
+        };
+        if (!delta && listResponseGate) await listResponseGate;
+        if (delta && deltaResponseGate) await deltaResponseGate;
+        return ok(result);
       }
-      if (path === '/api/items/mark-all') return noContent();
+      if (path === '/api/items/mark-all' && req.method() === 'POST') {
+        if (markAllGate) await markAllGate;
+        for (const item of inScope(url.searchParams)) item.status = 'read';
+        if (markAllResponseGate) await markAllResponseGate;
+        return noContent();
+      }
       if (/^\/api\/items\/\d+$/.test(path)) {
         const item = allItems.find((it) => it.id === Number(path.split('/').at(-1)));
         if (!item) return route.fulfill({ status: 404, body: '' });
@@ -273,9 +311,15 @@ async function main() {
         }
         if (req.method() === 'PUT') {
           const changes = req.postDataJSON();
+          if (failNextRead && changes.status === 'read') {
+            failNextRead = false;
+            return route.fulfill({ status: 503, body: '' });
+          }
           if (readGate && changes.status === 'read') await readGate;
+          if (unreadGate && changes.status === 'unread') await unreadGate;
+          const headers = changes.status ? { 'X-Item-Status-Changed': String(changes.status !== item.status) } : {};
           Object.assign(item, changes);
-          return noContent();
+          return route.fulfill({ status: 204, headers, body: '' });
         }
       }
       return route.fulfill({ status: 404, body: '' });
@@ -301,6 +345,9 @@ async function main() {
     assert(await page.locator('#feed-list .folder-header').count() === 1, 'unread view hides empty folder');
     assert(await page.locator('.sidebar-count-badge').count() > 0, 'sidebar count badges');
     assert(apiCalls.filter(c => c.path === '/api/stats').length === 1, 'startup requests counts once');
+
+    assert(apiCalls.some(c => c.path === '/api/feeds' && c.search === '?include_icon=0'), 'Web list omits icon data');
+    await waitFor(() => apiCalls.some(c => c.path === '/api/feeds/1/icon'), 'individual feed icon');
 
     // The All view brings the empty folder back.
     await page.click('#status-tabs button[data-filter="all"]');
@@ -444,10 +491,37 @@ async function main() {
       'infinite scroll loads the remaining items',
     );
 
+    // Delayed prefetch must not block movement within the current page.
+    let releasePage;
+    nextPageGate = new Promise(resolve => { releasePage = resolve; });
+    const beforeKeys = apiCalls.length;
+    try {
+      await page.locator('[data-feed-id="1"] .feed-row').click();
+      await waitFor(async () => await page.locator('#item-list .item-entry').count() === 40, 'keyboard first page');
+      await article(134).click();
+      await page.keyboard.press('j');
+      const selectedID = () => page.locator('#item-list .selected').getAttribute('data-item-id');
+      assert(await selectedID() === '135', 'j selects a loaded row before prefetch resolves');
+      await page.keyboard.press('k');
+      assert(await selectedID() === '134', 'k moves immediately during prefetch');
+      for (let i = 0; i < 8; i++) await page.keyboard.press('j');
+      assert(await selectedID() === '139', 'pending next page keeps the last loaded selection');
+      releasePage();
+      await waitFor(async () => await selectedID() === '140', 'one step onto the new page');
+      await waitFor(() => [135, 137, 139].every(id => feed1Items[id - 100].status === 'read'), 'keyboard reads saved');
+      assert(apiCalls.slice(beforeKeys).filter(c => c.path === '/api/items' && c.search.includes('cursor=')).length === 1,
+        'keyboard and scroll share one page request');
+    } finally {
+      releasePage();
+      nextPageGate = null;
+    }
+
     // 9. Reading an item in the first page does not skip an unread article in the second.
     for (const item of feed1Items) item.status = 'unread';
     await page.click('#status-tabs button[data-filter="unread"]');
     await waitFor(async () => (await page.locator('#item-list .item-entry.unread').count()) === 40, 'first unread page');
+    await waitFor(async () => await page.locator('[data-feed-id="1"] .sidebar-count-badge').textContent() === '45',
+      'initial unread counts');
     const beforeRead = apiCalls.length;
     let releaseRead;
     let releaseReadDetail;
@@ -488,29 +562,62 @@ async function main() {
     );
 
     // 10. Articles and unread counts update as soon as a feed saves new articles.
+    const retained = await article(130).elementHandle();
+    await article(130).evaluate(row => row.scrollIntoView({ block: 'center' }));
+    const rowTop = () => article(130).evaluate(row => row.getBoundingClientRect().top);
+    const oldTop = await rowTop();
+    await article(130).evaluate(row => { row.querySelector('.item-date').textContent = 'stale'; });
     const beforeRefresh = apiCalls.length;
     await page.click('#btn-refresh');
     await waitFor(
       () => apiCalls.slice(beforeRefresh).filter(c => c.path === '/api/status').length >= 2,
       'refresh status polling',
     );
-    assert(!apiCalls.slice(beforeRefresh).some(c => ['/api/items', '/api/stats'].includes(c.path)),
+    assert(!apiCalls.slice(beforeRefresh).some(c => ['/api/items', '/api/items/refresh', '/api/stats'].includes(c.path)),
       'polling without new articles skips list and count requests');
+    allItems.push(makeItem(203, 2));
+    articleRevision++;
+    await waitFor(async () => await page.locator('[data-feed-id="2"] .sidebar-count-badge').textContent() === '2',
+      'other feed saved');
+    assert(refreshChanges.length === 0, 'unrelated feed skips the current list');
+    // A trailing read sync sees the new count before the next revision poll.
+    const alphaBadge = page.locator('[data-feed-id="1"] .sidebar-count-badge');
+    await page.keyboard.press('r');
+    await waitFor(async () => await alphaBadge.textContent() === '45', 'undo read');
+    await page.keyboard.press('r');
+    await waitFor(async () => await alphaBadge.textContent() === '44', 'read again');
     allItems.unshift(makeItem(99, 1));
+    await waitFor(async () => await alphaBadge.textContent() === '45', 'trailing sync includes the arrival');
     articleRevision++;
     await waitFor(
       async () => await page.locator('#item-list .item-entry').first().getAttribute('data-item-id') === '99' &&
         await page.locator('[data-feed-id="1"] .sidebar-count-badge').textContent() === '45',
       'list and unread count update while acquisition is still running',
     );
+    assert(await article(100).count() === 0, 'a read selection leaves the unread filter');
     assert((await detailBody.textContent()).includes('Body of article 100'), 'refresh preserves the open article');
 
     allItems.unshift({ ...makeItem(98, 1), status: 'unread' });
     articleRevision++;
+    await waitFor(async () => await article(98).count() === 1, 'second arrival while refreshing');
+    // A remote swap changes membership without changing either count or revision.
+    feed1Items[0].status = 'unread';
+    feed1Items[1].status = 'read';
     refreshRunning = false;
     await waitFor(async () => await page.locator('#btn-refresh').isEnabled(), 'refresh completes');
     assert(await page.locator('[data-feed-id="1"] .sidebar-count-badge').textContent() === '46', 'badge includes the last article');
     assert(await page.locator('#item-list .item-entry').first().getAttribute('data-item-id') === '98', 'list includes the last article');
+
+    assert(await article(100).getAttribute('aria-selected') === 'true' && await article(101).count() === 0,
+      'final check restores the selected row and excludes the remote read');
+    assert((await detailBody.textContent()).includes('Body of article 100'), 'selected body retained');
+    assert(Math.abs(await rowTop() - oldTop) < 1, 'refresh preserves scroll position');
+    assert(refreshChanges.flat().join() === '99,98,100', 'only changed summaries were transferred');
+    assert(await article(130).evaluate((row, earlier) => row === earlier, retained), 'unchanged article row reused');
+    assert(await article(130).evaluate(row => row.querySelector('.item-date').textContent !== 'stale'),
+      'relative time refreshed on a reused row');
+    await retained.dispose();
+    assert(!apiCalls.slice(beforeRefresh).some(c => c.path === '/api/items'), 'no full list reload during refresh');
 
     // 11. Selecting a feed again includes articles saved while the page was open.
     allItems.unshift(makeItem(97, 1));
@@ -525,6 +632,363 @@ async function main() {
       'badge includes the article saved in the background',
     );
     assert(await page.locator('#item-list .item-entry').first().getAttribute('data-item-id') === '97', 'list includes the background article');
+
+    // Count changes are local until the trailing sync; a second device
+    // can change a different feed during that interval.
+    const beforeBurst = apiCalls.length;
+    const betaBadge = page.locator('[data-feed-id="2"] .sidebar-count-badge');
+    const previousBeta = await betaBadge.elementHandle();
+    for (const id of [97, 98, 99]) await article(id).click();
+    await waitFor(async () => await page.locator('[data-folder-id="10"] .folder-header .sidebar-count-badge').textContent() === '44',
+      'folder follows three confirmed reads');
+    assert(await betaBadge.evaluate((badge, previous) => badge === previous, previousBeta), 'unrelated badge retained');
+    await previousBeta.dispose();
+    feed2Items[1].status = 'read';
+    await waitFor(async () => await betaBadge.textContent() === '1', 'trailing sync picks up a remote read');
+    assert(apiCalls.slice(beforeBurst).filter(c => c.path === '/api/stats').length === 1, 'one count request per burst');
+    // A failed PUT leaves both the row and the badge untouched. On retry
+    // the user's reversal during the write must be applied afterwards.
+    failNextRead = true;
+    await article(102).click();
+    await waitFor(() => sawReadFailure, 'read failure reported');
+    const stillUnread = async () => await article(102).evaluate(row => row.classList.contains('unread')) &&
+      await page.locator('[data-feed-id="1"] .sidebar-count-badge').textContent() === '44';
+    assert(await stillUnread(), 'failed read does not change the count');
+    const beforeRetry = apiCalls.length;
+    readGate = new Promise(resolve => { releaseRead = resolve; });
+    try {
+      await article(102).click();
+      await page.keyboard.press('r');
+      releaseRead();
+      await waitFor(() => apiCalls.slice(beforeRetry).filter(c => c.method === 'PUT').length === 2,
+        'pending read followed by unread');
+      await waitFor(stillUnread, 'row and count restored on reversal');
+    } finally {
+      releaseRead();
+      readGate = null;
+    }
+    // The trailing counts can see a remote read before the displayed row does.
+    feed1Items[3].status = 'read';
+    await waitFor(async () => await alphaBadge.textContent() === '43', 'remote read counted');
+    await article(103).click();
+    await waitFor(async () => await article(103).evaluate(row => !row.classList.contains('unread')), 'stale row updated');
+    assert(await alphaBadge.textContent() === '43', 'an unchanged PUT does not subtract twice');
+
+    // Hold a snapshot excluding 103 until the local unread write has completed.
+    feeds[1].folder_id = 10;
+    let releaseDelta;
+    deltaResponseGate = new Promise(resolve => { releaseDelta = resolve; });
+    try {
+      const before = refreshChanges.length;
+      await page.click('#btn-refresh');
+      await waitFor(() => refreshRunning, 'refresh started');
+      refreshRunning = false;
+      await waitFor(() => refreshChanges.length > before, 'read selection excluded from snapshot');
+      await page.keyboard.press('r');
+      await waitFor(async () => await alphaBadge.textContent() === '44', 'unread committed before response');
+      releaseDelta();
+      await waitFor(async () => await page.locator('#btn-refresh').isEnabled(), 'membership reconciled');
+      assert(await article(103).getAttribute('aria-selected') === 'true' &&
+        await article(103).evaluate(row => row.classList.contains('unread')), 'stale delta keeps the unread selection');
+    } finally {
+      releaseDelta();
+      deltaResponseGate = null;
+    }
+
+    // Reverse the race. Closing the detail must not cancel the pending unread.
+    await page.keyboard.press('r');
+    await waitFor(async () => await alphaBadge.textContent() === '43', 'read before closing');
+    let releaseUnread;
+    unreadGate = new Promise(resolve => { releaseUnread = resolve; });
+    deltaResponseGate = new Promise(resolve => { releaseDelta = resolve; });
+    try {
+      const before = refreshChanges.length;
+      await page.click('#btn-refresh');
+      await waitFor(() => refreshRunning, 'refresh before closing');
+      refreshRunning = false;
+      await waitFor(() => refreshChanges.length > before, 'delta excludes read row');
+      await page.keyboard.press('r');
+      await page.keyboard.press('q');
+      releaseDelta();
+      await waitFor(async () => await article(103).count() === 0, 'read row removed');
+      releaseUnread();
+      await waitFor(async () => await article(103).count() === 1 && await alphaBadge.textContent() === '44',
+        'unread row restored after closing');
+      assert(await article(103).getAttribute('aria-selected') === 'false', 'restored row stays unselected');
+    } finally {
+      releaseDelta();
+      releaseUnread();
+      deltaResponseGate = unreadGate = null;
+    }
+
+    // Counts can succeed independently of the folder metadata. A later
+    // local decrement must use the same baseline for both badges.
+    const savedItems = allItems.map(item => ({ ...item }));
+    feed1Items[4].status = 'read';
+    failNextFolders = true;
+    let folderError;
+    page.once('dialog', dialog => {
+      folderError = dialog.message();
+      return dialog.accept();
+    });
+    await page.click('#btn-refresh');
+    await waitFor(() => refreshRunning, 'refresh before folder failure');
+    refreshRunning = false;
+    await waitFor(() => folderError?.includes('GET /api/folders'), 'folder request failed');
+    await waitFor(async () => await alphaBadge.textContent() === '43', 'remote counts after folder failure');
+    await article(105).click();
+    await waitFor(async () => await alphaBadge.textContent() === '42', 'next local count applied');
+    assert(await page.locator('[data-folder-id="10"] .folder-header .sidebar-count-badge').textContent() === '43',
+      'folder includes Alpha and Beta after partial failure');
+
+    for (const item of allItems) {
+      item.status = [102, 103, 104, 203].includes(item.id) ? 'unread' : 'read';
+      item.starred = [107, 203].includes(item.id);
+    }
+    await page.locator('[data-folder-id="10"] .folder-header').click();
+    await waitFor(async () => await alphaBadge.textContent() === '3' && await article(104).count() === 1,
+      'folder filters by membership');
+    assert(await article(203).count() === 1, 'both feeds in the folder');
+
+    let releaseMarkAll;
+    readGate = new Promise(resolve => { releaseRead = resolve; });
+    markAllGate = new Promise(resolve => { releaseMarkAll = resolve; });
+    try {
+      const start = apiCalls.length;
+      await article(104).click();
+      await waitFor(() => apiCalls.slice(start).some(c => c.method === 'PUT'), 'pending read in folder');
+      await page.click('#btn-refresh');
+      await waitFor(() => refreshRunning, 'refresh during read');
+      allItems.unshift({ ...makeItem(96, 1), status: 'unread' });
+      articleRevision++;
+      await waitFor(async () => await article(96).count() === 1, 'new arrival appears before read finishes');
+      feeds[1].folder_id = null;
+      refreshRunning = false;
+      await waitFor(async () => await page.locator('#btn-refresh').isEnabled(), 'folder refreshed');
+      assert(await article(203).count() === 0, 'final check follows changed folder membership');
+      assert(refreshChanges.at(-1).length === 0, 'final check transfers no unchanged summaries');
+
+      await page.keyboard.press('r');
+      page.once('dialog', dialog => dialog.accept());
+      await page.keyboard.press('Shift+R');
+      releaseRead();
+      const mutations = () => apiCalls.slice(start).filter(c => c.method === 'PUT' || c.path === '/api/items/mark-all');
+      await waitFor(() => mutations().some(c => c.path === '/api/items/mark-all'), 'bulk read started');
+      assert(mutations().length === 3 && mutations().at(-1).search === '?folder_id=10' &&
+        feed1Items[4].status === 'unread',
+        'folder read follows the earlier reversal');
+      await page.locator('[data-feed-id="2"] .feed-row').click();
+      await waitFor(async () => await article(203).count() === 1, 'changed source during bulk read');
+      releaseMarkAll();
+      await waitFor(async () => await page.locator('[data-feed-id="1"]').count() === 0, 'folder read completed');
+      assert(allItems.every(item => item.feed_id !== 1 || item.status === 'read'), 'no stale unread write after bulk read');
+      assert(await article(203).evaluate(row => row.classList.contains('unread')), 'new scope stays unread');
+    } finally {
+      releaseRead();
+      releaseMarkAll();
+      readGate = markAllGate = null;
+    }
+
+    // Removing the last star must leave the empty feed even during a read PUT.
+    await page.click('#status-tabs button[data-filter="starred"]');
+    await waitFor(async () => await article(203).count() === 1, 'last star in Beta');
+    readGate = new Promise(resolve => { releaseRead = resolve; });
+    try {
+      await article(203).click();
+      await page.click('#btn-star');
+      await waitFor(async () => await page.locator('#item-list-title').textContent() === 'Starred' &&
+        await article(107).count() === 1, 'falls back to all starred articles');
+    } finally {
+      releaseRead();
+      readGate = null;
+    }
+    await waitFor(() => allItems.find(item => item.id === 203).status === 'read', 'last read completed');
+
+    // Another device moves Beta into the folder without a sidebar reload.
+    for (const item of allItems) item.status = [102, 103, 203].includes(item.id) ? 'unread' : 'read';
+    await page.click('#status-tabs button[data-filter="unread"]');
+    await waitFor(async () => await alphaBadge.count() === 1, 'Alpha visible again');
+    feeds[1].folder_id = 10;
+    await page.click('[data-folder-id="10"] .folder-header');
+    await waitFor(async () => await article(203).count() === 1 && await article(102).count() === 1,
+      'folder GET includes newly moved Beta');
+    readGate = new Promise(resolve => { releaseRead = resolve; });
+    try {
+      const start = apiCalls.length;
+      const writes = () => apiCalls.slice(start).filter(c => c.method === 'PUT' || c.path === '/api/items/mark-all');
+      await article(102).click();
+      await article(203).click();
+      await waitFor(() => writes().length === 2, 'different articles start in parallel');
+      await page.keyboard.press('r');
+      page.once('dialog', dialog => dialog.accept());
+      await page.keyboard.press('Shift+R');
+      releaseRead();
+      await waitFor(() => writes().length === 4, 'folder writes complete');
+      assert(writes().at(-1).path === '/api/items/mark-all', 'folder POST follows the reversal on Beta');
+      await waitFor(async () => await betaBadge.textContent() === '0' && await alphaBadge.textContent() === '0',
+        'bulk read clears both counts');
+      assert(allItems.every(item => item.status === 'read') && await article(203).count() === 1 &&
+        await page.locator('#item-list .item-entry.unread').count() === 0, 'read rows stay until navigation');
+    } finally {
+      releaseRead();
+      readGate = null;
+      feeds[1].folder_id = null;
+    }
+
+    // An arrival after the commit is unread in either response order.
+    for (const postFirst of [true, false]) {
+      feed1Items[2].status = 'unread';
+      await page.click('[data-feed-id="1"] .feed-row');
+      await waitFor(async () => await article(102).count() === 1 && await alphaBadge.textContent() === '1',
+        'one unread article before bulk read');
+      let releaseList;
+      markAllResponseGate = new Promise(resolve => { releaseMarkAll = resolve; });
+      try {
+        page.once('dialog', dialog => dialog.accept());
+        await page.keyboard.press('Shift+R');
+        await waitFor(() => feed1Items[2].status === 'read', 'bulk committed before response');
+        const arrival = makeItem(postFirst ? 95 : 93, 1);
+        allItems.unshift(arrival);
+        if (postFirst) firstPageGate = new Promise(resolve => { releaseList = resolve; });
+        const start = apiCalls.length;
+        await page.click('[data-feed-id="1"] .feed-row');
+        await waitFor(() => apiCalls.slice(start).some(c => c.path === '/api/items'), 'same feed requested');
+        if (!postFirst) await waitFor(async () => await article(arrival.id).count() === 1, 'GET returned first');
+        const beforeResponse = apiCalls.length;
+        releaseMarkAll();
+        await waitFor(() => apiCalls.slice(beforeResponse).some(c => c.path === '/api/stats'), 'POST acknowledged');
+        releaseList?.();
+        await waitFor(async () => await article(arrival.id).count() === 1 && await alphaBadge.textContent() === '1',
+          'post-commit arrival counted');
+        assert(await article(arrival.id).evaluate(row => row.classList.contains('unread')), 'arrival still unread');
+        await article(arrival.id).click();
+        await waitFor(async () => arrival.status === 'read' && await alphaBadge.textContent() === '0',
+          'opening the arrival sends a read PUT');
+        allItems.shift();
+      } finally {
+        releaseMarkAll();
+        releaseList?.();
+        markAllResponseGate = firstPageGate = null;
+      }
+    }
+
+    // Freeze page two after taking its unread snapshot. A backdated arrival
+    // saved after the bulk commit belongs beyond the very same cursor.
+    for (const postFirst of [true, false]) {
+      for (const item of feed1Items) item.status = 'unread';
+      await page.click('[data-feed-id="1"] .feed-row');
+      await waitFor(async () => await article(139).count() === 1 && await alphaBadge.textContent() === '45',
+        'first unread page before bulk read');
+      let releaseList;
+      listResponseGate = new Promise(resolve => { releaseList = resolve; });
+      markAllResponseGate = new Promise(resolve => { releaseMarkAll = resolve; });
+      const start = apiCalls.length;
+      try {
+        await page.locator('#item-list').evaluate(el => { el.scrollTop = el.scrollHeight; });
+        await waitFor(() => apiCalls.slice(start).some(c => c.search.includes('cursor=139')), 'page two captured');
+        page.once('dialog', dialog => dialog.accept());
+        await page.keyboard.press('Shift+R');
+        await waitFor(() => feed1Items.every(item => item.status === 'read'), 'bulk includes page two');
+        const arrival = makeItem(205, 1);
+        allItems.push(arrival);
+        if (!postFirst) {
+          const response = page.waitForResponse(r => new URL(r.url()).searchParams.has('cursor'));
+          releaseList();
+          await (await response).finished();
+          await nextFrames();
+        }
+        releaseMarkAll();
+        await waitFor(async () => await alphaBadge.textContent() === '1', 'only the late arrival is counted');
+        releaseList();
+        await waitFor(async () => await article(205).count() === 1, 'late arrival on the reconciled page');
+        assert(await page.locator('#item-list .item-entry.unread').count() === 1 &&
+          await article(205).evaluate(row => row.classList.contains('unread')), 'no stale unread rows from page two');
+        const pages = apiCalls.slice(start).filter(c => c.path === '/api/items');
+        assert(await page.locator('#item-list .item-entry').count() === 41 && await article(139).count() === 1 &&
+          pages.length === 2 && pages.every(c => c.search.includes('cursor=139')),
+          'bulk read retains the first page without reloading it');
+        await article(205).click();
+        await waitFor(async () => arrival.status === 'read' && await alphaBadge.textContent() === '0',
+          'opening the second-page arrival marks it read');
+        allItems.pop();
+      } finally {
+        releaseList();
+        releaseMarkAll();
+        listResponseGate = markAllResponseGate = null;
+      }
+    }
+
+    // Reopening the same feed retains the detail while the list is replaced.
+    for (const item of allItems) item.status = [101, 103, 203].includes(item.id) ? 'unread' : 'read';
+    await page.click('[data-feed-id="1"] .feed-row');
+    await waitFor(async () => await alphaBadge.textContent() === '2' && await betaBadge.textContent() === '1',
+      'both feeds have unread items');
+    for (const order of ['list first', 'PUT first', 'other feed']) {
+      await article(101).click();
+      await waitFor(async () => await alphaBadge.textContent() === '1', 'one other unread article remains');
+      let releaseList;
+      unreadGate = new Promise(resolve => { releaseUnread = resolve; });
+      if (order === 'PUT first') listResponseGate = new Promise(resolve => { releaseList = resolve; });
+      try {
+        const before = refreshChanges.length;
+        const start = apiCalls.length;
+        await page.keyboard.press('r');
+        await waitFor(() => apiCalls.slice(start).some(c => c.method === 'PUT'), 'pending unread PUT');
+        const other = order === 'other feed';
+        await page.click(other ? '[data-feed-id="2"] .feed-row' : '[data-feed-id="1"] .feed-row');
+        await waitFor(() => apiCalls.slice(start).some(c => c.path === '/api/items'), 'new list snapshot');
+        if (!releaseList) await waitFor(async () => await article(other ? 203 : 103).count() === 1, 'list returned');
+        releaseUnread();
+        await waitFor(async () => await alphaBadge.textContent() === '2', 'unread PUT applied');
+        releaseList?.();
+        if (other) {
+          assert(await article(101).count() === 0 && await article(203).count() === 1 && refreshChanges.length === before,
+            'unread completion leaves the other feed alone');
+        } else {
+          await waitFor(async () => await article(101).count() === 1, 'unread row restored after ' + order);
+          assert(await article(101).getAttribute('aria-selected') === 'true' &&
+            await article(101).evaluate(row => row.classList.contains('unread')), 'selection restored in same feed');
+        }
+      } finally {
+        releaseUnread();
+        releaseList?.();
+        unreadGate = listResponseGate = null;
+      }
+    }
+
+    // A detail can outlive its membership in the current folder.
+    feeds[1].folder_id = 10;
+    const refreshFolder = async () => {
+      await page.click('#btn-refresh');
+      await waitFor(() => refreshRunning, 'refresh after moving Beta');
+      refreshRunning = false;
+      await waitFor(async () => await page.locator('#btn-refresh').isEnabled(), 'folder membership refreshed');
+    };
+    await refreshFolder();
+    await page.click('[data-folder-id="10"] .folder-header');
+    await waitFor(async () => await article(101).count() === 1 && await article(203).count() === 1, 'folder with Beta');
+    await article(203).click();
+    await waitFor(async () => await betaBadge.textContent() === '0', 'read Beta in folder');
+    await page.keyboard.press('r');
+    await waitFor(async () => await betaBadge.textContent() === '1', 'Beta unread again');
+    feeds[1].folder_id = null;
+    await refreshFolder();
+    assert(await article(203).count() === 0 && (await detailBody.textContent()).includes('Body of article 203'),
+      'moved article remains open only in the detail');
+    page.once('dialog', dialog => dialog.accept());
+    await page.keyboard.press('Shift+R');
+    await waitFor(async () => await alphaBadge.textContent() === '0', 'remaining folder marked read');
+    const moved = allItems.find(item => item.id === 203);
+    assert(await page.locator('#btn-toggle-read').evaluate(button => !button.classList.contains('active')) &&
+      await betaBadge.textContent() === '1' && moved.status === 'unread',
+      'bulk read preserves the moved article and badge');
+    await page.keyboard.press('r');
+    await waitFor(async () => moved.status === 'read' &&
+      await betaBadge.textContent() === '0', 'next toggle marks the moved article read');
+
+    allItems.shift();
+    savedItems.forEach((saved, index) => Object.assign(allItems[index], saved));
+    for (const id of [97, 98, 99]) allItems.find(item => item.id === id).status = 'unread';
 
     // 12. A sentinel already inside the margin during page one must still load page two.
     await page.addInitScript(() => {
@@ -597,6 +1061,8 @@ async function main() {
     assert(await firstVisible() === anchor, 'first visible article is preserved');
 
     // 14. A status response and a subsequent page can observe the same translation revision.
+    await page.click('#status-tabs button[data-filter="all"]');
+    await waitFor(async () => await searchRows.count() === 40, 'first page in All');
     translationStatus.running = true;
     let releaseStatus;
     let releaseSearch;
@@ -607,9 +1073,17 @@ async function main() {
       await feedRow.click();
       await waitFor(async () => (await searchRows.count()) === 40, 'fresh first search page');
       await waitFor(() => apiCalls.slice(beforeOverlap).some(c => c.path === '/api/status'), 'translation status pending');
+      nextPageGate = new Promise(resolve => { releasePage = resolve; });
+      await article(translatedMatches[39].id).click();
+      await page.keyboard.press('j');
+      await page.keyboard.press('j');
+      await waitFor(() => apiCalls.slice(beforeOverlap).some(c => c.search.includes('cursor=')), 'pending search page');
+      // A previously read article now matches above the selection in All.
+      feed1Items[1].translated_title = '検索語の翻訳';
+      feed1Items[1].title_translation_state = 'translated';
       translationStatus.revision++;
       translationStatus.running = false;
-      await list.evaluate(el => { el.scrollTop = el.scrollHeight; });
+      releasePage();
       const searchReloads = () => apiCalls.slice(beforeOverlap).filter(c =>
         c.path === '/api/items' && Number(new URLSearchParams(c.search).get('limit')) > 40);
       await waitFor(() => searchReloads().length > 0, 'scroll detects the new revision');
@@ -619,9 +1093,13 @@ async function main() {
       await (await statusResponse).finished();
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       releaseSearch();
-      await waitFor(async () => (await searchRows.count()) === translatedMatches.length, 'all matches once');
+      await waitFor(async () => (await searchRows.count()) === translatedMatches.length + 1, 'all matches once');
       assert(searchReloads().length === 1, 'status and paging share a single search reload');
+      assert(await article(translatedMatches[40].id).getAttribute('aria-selected') === 'true',
+        'one pending step follows the selected ID across the search reload');
     } finally {
+      releasePage();
+      nextPageGate = null;
       releaseStatus();
       releaseSearch();
       translationStatusGate = null;
@@ -631,6 +1109,8 @@ async function main() {
     // 15. Subscribing to an empty feed selects it without fetching the previous scope.
     await page.locator('#search-input').fill('');
     await waitFor(async () => (await searchRows.count()) === 40, 'cleared search');
+    await page.click('#status-tabs button[data-filter="unread"]');
+    await waitFor(async () => await searchRows.count() === 40, 'unread before subscribe');
     const beforeSubscribe = apiCalls.length;
     await page.click('#btn-add-feed');
     await page.locator('#input-feed-url').fill('https://example.invalid/empty.xml');

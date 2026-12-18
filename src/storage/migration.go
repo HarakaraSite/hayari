@@ -129,6 +129,9 @@ var migrations = []string{
 	`CREATE INDEX idx_items_visible_unread_feed_date ON items(status, feed_id, date) WHERE status = 'unread' AND hidden = 0`,
 	// 40: Seek directly to the time window of an incremental Reader API sync.
 	`CREATE INDEX idx_items_visible_stored_at ON items(COALESCE(stored_at, unixepoch(date))) WHERE hidden = 0`,
+	// 41: Keep the global unread page in date order even before ANALYZE.
+	// The implicit rowid at the end of the index is the item ID tie-breaker.
+	`CREATE INDEX idx_items_visible_unread_date ON items(status, date) WHERE status = 'unread' AND hidden = 0`,
 }
 
 func (s *Storage) migrate() error {

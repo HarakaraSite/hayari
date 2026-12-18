@@ -97,11 +97,11 @@ func (f ItemFilter) where() (string, []interface{}) {
 			clauses = append(clauses, "i.id < ?")
 			args = append(args, f.Cursor.ID)
 		case f.OldestFirst:
-			clauses = append(clauses, "(i.date > ? OR (i.date = ? AND i.id > ?))")
-			args = append(args, f.Cursor.Date, f.Cursor.Date, f.Cursor.ID)
+			clauses = append(clauses, "(i.date, i.id) > (?, ?)")
+			args = append(args, f.Cursor.Date, f.Cursor.ID)
 		default:
-			clauses = append(clauses, "(i.date < ? OR (i.date = ? AND i.id < ?))")
-			args = append(args, f.Cursor.Date, f.Cursor.Date, f.Cursor.ID)
+			clauses = append(clauses, "(i.date, i.id) < (?, ?)")
+			args = append(args, f.Cursor.Date, f.Cursor.ID)
 		}
 	}
 
@@ -344,11 +344,23 @@ func applySearchFilter(where string, args []interface{}, search string) (string,
 }
 
 func (s *Storage) UpdateItemStatus(id int64, status string) error {
-	if status != "read" && status != "unread" {
-		return fmt.Errorf("invalid item status: %q", status)
-	}
-	_, err := s.db.Exec("UPDATE items SET status = ? WHERE id = ?", status, id)
+	_, err := s.ChangeItemStatus(id, status)
 	return err
+}
+
+// ChangeItemStatus reports whether this write changed the visible unread count.
+func (s *Storage) ChangeItemStatus(id int64, status string) (bool, error) {
+	if status != "read" && status != "unread" {
+		return false, fmt.Errorf("invalid item status: %q", status)
+	}
+	var visible bool
+	err := s.db.QueryRow(`
+		UPDATE items SET status = ? WHERE id = ? AND status != ?
+		RETURNING hidden = 0`, status, id, status).Scan(&visible)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return visible, err
 }
 
 func (s *Storage) SetStarred(id int64, starred bool) error {
@@ -424,13 +436,26 @@ func (s *Storage) GetUnreadCountsByFeed() ([]FeedUnreadStat, error) {
 	return stats, rows.Err()
 }
 
+// The Web sidebar only needs counts. Reader sync also needs MAX(date).
+func (s *Storage) GetUnreadFeedCounts() ([]FeedCount, error) {
+	return s.feedCounts(`
+		SELECT feed_id, COUNT(*)
+		FROM items
+		WHERE status = 'unread' AND hidden = 0
+		GROUP BY feed_id`)
+}
+
 // GetStarredCountsByFeed returns the number of starred items for each feed.
 func (s *Storage) GetStarredCountsByFeed() ([]FeedCount, error) {
-	rows, err := s.db.Query(`
+	return s.feedCounts(`
 		SELECT feed_id, COUNT(*)
 		FROM items
 		WHERE starred = 1 AND hidden = 0
 		GROUP BY feed_id`)
+}
+
+func (s *Storage) feedCounts(query string) ([]FeedCount, error) {
+	rows, err := s.db.Query(query)
 	if err != nil {
 		return nil, err
 	}

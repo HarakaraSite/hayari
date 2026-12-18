@@ -30,7 +30,17 @@ func scanFeed(row interface{ Scan(...any) error }, f *Feed) error {
 }
 
 func (s *Storage) ListFeeds() ([]Feed, error) {
-	rows, err := s.db.Query(`SELECT ` + feedColumns + ` FROM feeds ORDER BY title`)
+	return s.listFeeds(feedColumns)
+}
+
+// ListFeedsWithoutIcons leaves the data URL in SQLite. The Web UI fetches
+// individual icons through the cacheable /icon endpoint.
+func (s *Storage) ListFeedsWithoutIcons() ([]Feed, error) {
+	return s.listFeeds(`id, folder_id, title, feed_url, site_url, NULL, last_refreshed, last_error, last_modified, etag, title_filter_keywords`)
+}
+
+func (s *Storage) listFeeds(columns string) ([]Feed, error) {
+	rows, err := s.db.Query(`SELECT ` + columns + ` FROM feeds ORDER BY title`)
 	if err != nil {
 		return nil, err
 	}

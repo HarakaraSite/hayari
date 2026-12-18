@@ -937,3 +937,79 @@ func TestMarkAllReadEmptyFilter(t *testing.T) {
 		t.Errorf("after MarkAllRead unread = %d, want 0", len(unread))
 	}
 }
+
+func TestGlobalUnreadMigrationAndPaging(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "prior.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := &Storage{db: db}
+	if _, err := db.Exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	for version, statement := range migrations[:41] {
+		if err := old.applyMigration(version, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 2 {
+		feed, err := old.CreateFeed(fmt.Sprintf("https://example.invalid/%d", i), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var items []Item
+		for j := range 10 {
+			item := Item{FeedID: feed.ID, GUID: fmt.Sprint(j), Date: time.Unix(1700000000+int64(j/3), 123000000), Hidden: j == 5}
+			if j == 1 {
+				item.Status = "read"
+			}
+			items = append(items, item)
+		}
+		if err := old.CreateItems(items); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var index string
+	if err := s.db.QueryRow("SELECT name FROM sqlite_schema WHERE name='idx_items_visible_unread_date'").Scan(&index); err != nil {
+		t.Fatal(err)
+	}
+	// Same-date ties span pages and feeds. The final row of the previous
+	// page can disappear from the unread filter before the next request.
+	for _, asc := range []bool{false, true} {
+		filter := ItemFilter{Status: "unread", OldestFirst: asc}
+		want := []int64{20, 10, 19, 18, 17, 9, 8, 7, 15, 14, 5, 4, 13, 11, 3, 1}
+		if asc {
+			slices.Reverse(want)
+		}
+		var got []int64
+		for len(got) < len(want) {
+			page, err := s.ListItemSummaries(filter, 3, 0)
+			if err != nil || len(page) == 0 {
+				t.Fatalf("page after %v: %v", got, err)
+			}
+			for _, item := range page {
+				got = append(got, item.ID)
+			}
+			last := page[len(page)-1]
+			if err := s.UpdateItemStatus(last.ID, "read"); err != nil {
+				t.Fatal(err)
+			}
+			filter.Cursor = &ItemCursor{Date: last.StoredDate, ID: last.ID}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("asc=%t: got %v, want %v", asc, got, want)
+		}
+		if err := s.UpdateItemsState(got, "unread", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

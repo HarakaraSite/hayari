@@ -78,6 +78,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 
 	// Items
 	mux.HandleFunc("/api/items", auth(s.handleItems))
+	mux.HandleFunc("/api/items/refresh", auth(s.handleItems))
 	mux.HandleFunc("/api/items/mark-all", auth(s.handleMarkAllRead))
 	mux.HandleFunc("/api/items/", auth(s.handleItem))
 
@@ -208,7 +209,11 @@ func (s *Server) handleFolder(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleFeeds(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		feeds, err := s.db.ListFeeds()
+		list := s.db.ListFeeds
+		if r.URL.Query().Get("include_icon") == "0" {
+			list = s.db.ListFeedsWithoutIcons
+		}
+		feeds, err := list()
 		if err != nil {
 			httpError(w, err, 500)
 			return
@@ -448,7 +453,8 @@ func (s *Server) handleFeedsRefresh(w http.ResponseWriter, r *http.Request) {
 // --- Items ---
 
 func (s *Server) handleItems(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	refresh := r.URL.Path == "/api/items/refresh"
+	if (refresh && r.Method != http.MethodPost) || (!refresh && r.Method != http.MethodGet) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -490,7 +496,23 @@ func (s *Server) handleItems(w http.ResponseWriter, r *http.Request) {
 		fetchLimit++
 	}
 	response := map[string]interface{}{}
-	if q.Get("include_content") == "0" {
+	if refresh {
+		var known []storage.ItemVersion
+		if err := json.NewDecoder(r.Body).Decode(&known); err != nil {
+			httpError(w, err, http.StatusBadRequest)
+			return
+		}
+		delta, err := s.db.RefreshItemSummaries(filter, known, limit)
+		if err != nil {
+			httpError(w, err, http.StatusInternalServerError)
+			return
+		}
+		response["ids"] = delta.IDs
+		response["items"] = delta.Items
+		if delta.Next != nil {
+			response["next_cursor"] = encodeItemCursor(delta.Next.Date, delta.Next.ID)
+		}
+	} else if q.Get("include_content") == "0" {
 		items, err := s.db.ListItemSummaries(pageFilter, fetchLimit, offset)
 		if err != nil {
 			httpError(w, err, 500)
@@ -515,7 +537,7 @@ func (s *Server) handleItems(w http.ResponseWriter, r *http.Request) {
 		}
 		response["items"] = items
 	}
-	if q.Get("include_total") != "0" {
+	if !refresh && q.Get("include_total") != "0" {
 		total, err := s.db.CountItems(filter)
 		if err != nil {
 			httpError(w, err, 500)
@@ -570,10 +592,12 @@ func (s *Server) handleItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid status", http.StatusBadRequest)
 			return
 		}
-		if err := s.db.UpdateItemStatus(id, *body.Status); err != nil {
+		changed, err := s.db.ChangeItemStatus(id, *body.Status)
+		if err != nil {
 			httpError(w, err, 500)
 			return
 		}
+		w.Header().Set("X-Item-Status-Changed", strconv.FormatBool(changed))
 	}
 	if body.Starred != nil {
 		if err := s.db.SetStarred(id, *body.Starred); err != nil {
@@ -714,7 +738,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	stats, err := s.db.GetUnreadCountsByFeed()
+	stats, err := s.db.GetUnreadFeedCounts()
 	if err != nil {
 		httpError(w, err, 500)
 		return
