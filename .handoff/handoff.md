@@ -30,6 +30,13 @@
 
 ## Checkpoints
 
+## 2026-12-18 v1.2.11 リリース
+
+- Web UI の既読・未読変更後の件数再取得をまとめ、フィード一覧から favicon データを除外した。手動更新は記事一覧を差分描画し、次ページの先読み中も読み込み済みの記事間を `j` / `k` で移動できるようにした。全体の未読一覧用の SQLite 索引を追加した（自動マイグレーション 41）。改善本体 `3401a38802b032290bdf31a015c9e2a2fb47ab96` を `main` と注釈付き `v1.2.11` タグで atomic push した。
+- vm200 で `go.mod` 指定の依存を取得し、`go mod verify`、`go test ./...`、`go vet ./...`、`go test -race ./...`、JavaScript 構文確認、`git diff --check`、CGO 無効の6対象ビルドが成功した。`./scripts/browser-e2e-smoke.sh` は実 Chromium 158（sandbox 有効・API モック）で成功した。
+- [Forgejo Actions run 25](https://forge.harakara.site/littleisland/hayari/actions/runs/25)（API run ID 268）の対象タグ・コミットと `build-and-release` の成功を確認し、[v1.2.11 リリース](https://forge.harakara.site/littleisland/hayari/releases/tag/v1.2.11) の英語ノートを更新した。
+- 公開バイナリ6件のサイズ・SHA-256 を公開情報と `SHA256SUMS` に照合し、全件で `vcs.revision` がタグ先に一致した。公開 Linux amd64 版を loopback と v1.2.10 スキーマの一時 DB で起動し、版番号、マイグレーション 41 と索引作成、ヘルスチェック、Cookie ログイン、手動更新 API の受付、favicon の分離取得、未読一覧のページ送り・本文、既読変更・未読件数・一覧差分、Google Reader API の未読 ID、SIGTERM 終了、SQLite の整合性を確認した。
+
 ## 2026-11-19 v1.2.10 リリース
 
 - Web UI の手動更新中に、保存できた新着から記事一覧と未読件数に反映する修正を `4371131f321f905e2a2e44afd6d1dc1d357e2053` にコミットし、`main` と注釈付き `v1.2.10` タグを atomic push した。
